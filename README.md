@@ -40,6 +40,10 @@ a bill you expected and one you did not. Nothing in the composer says which
 provider served the last call, so the only signal is the invoice at the end of
 the month — after the money is gone.
 
+Both comparisons are arithmetic on calls recorded from this project's own
+sessions and fixtures; the test suite asserts those exact ratios, so the numbers
+in this README cannot drift away from the code that produces them.
+
 There is a second, quieter problem: the naive comparison is *wrong*. OpenRouter
 keeps unavailable providers in its price list. On 2026-12-07 Sail Research was
 the cheapest row for this model (`$0.02`/`$0.20` per million tokens) while
