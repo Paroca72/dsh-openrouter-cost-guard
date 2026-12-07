@@ -1,5 +1,9 @@
 {
-  "title": "Guardia costi OpenRouter",
+  "meta": {
+    "title": "OpenRouter Cost Guard",
+    "description": "Un pallino verde o rosso prima del nome del modello nel composer: segnala quando una chiamata OpenRouter è stata instradata a un provider che costa almeno il doppio del più economico disponibile per lo stesso modello.",
+    "detail": "README.md"
+  },
   "dot.cheapest": "il minimo",
   "dot.lastCall": "ultima chiamata",
   "dot.unknown": "Guardia costi: nessun dato",

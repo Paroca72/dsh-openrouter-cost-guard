@@ -11,8 +11,8 @@
  *  - grey, hollow: no priced call is known yet.
  *
  * State comes from the Host route `/openrouter-cost-guard/state` and is polled
- * only while this session is running (plus once when it stops), so an idle
- * composer does no network work. The element stays inside the slot contract: it
+ * while this session is running or a call is still waiting for OpenRouter's
+ * metadata, so an idle composer with no pending call does no network work. The element stays inside the slot contract: it
  * renders content only, never takes clicks, and leaves search, focus, and the
  * trigger's accessibility text to the model selector.
  *
@@ -180,12 +180,14 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Format the call time in the reader's language. */
+    /** Format the call time in the reader's language, or nothing for an invalid stamp. */
     function time(at) {
+      const date = new Date(at)
+      if (Number.isNaN(date.getTime())) return ''
       try {
-        return new Intl.DateTimeFormat(language(), { hour: '2-digit', minute: '2-digit' }).format(new Date(at))
+        return new Intl.DateTimeFormat(language(), { hour: '2-digit', minute: '2-digit' }).format(date)
       } catch {
-        return new Date(at).toISOString().slice(11, 16)
+        return date.toISOString().slice(11, 16)
       }
     }
 
@@ -206,7 +208,10 @@ window.__ModuleLoader__.load({
           : `${money(state.baselineCost)} (${state.baselineProvider})`
         parts.push(`${money(state.usedCost)} vs ${baseline}`)
       }
-      if (typeof state.at === 'number') parts.push(`${t('dot.lastCall')} ${time(state.at)}`)
+      if (typeof state.at === 'number') {
+        const stamp = time(state.at)
+        if (stamp !== '') parts.push(`${t('dot.lastCall')} ${stamp}`)
+      }
       return parts.join(' · ')
     }
 
@@ -228,15 +233,18 @@ window.__ModuleLoader__.load({
 
     /**
      * The model label contribution: dot + catalog name for this exact model.
-     * The slot only exists for OpenRouter; other providers keep their plain name.
+     * Only configured provider routes carry the dot; every other provider keeps
+     * its plain catalog name.
      */
     function ModelLabel(props) {
       const { provider, model, placement, sessionId, useSession } = props
       const running = typeof useSession === 'function' ? useSession(snapshot => snapshot.running === true) === true : false
       const states = useGuardStates(sessionId, running)
       const name = model !== null && typeof model === 'object' ? model.name ?? '' : ''
+      const modelId = model !== null && typeof model === 'object' && typeof model.id === 'string' ? model.id : undefined
+      if (typeof modelId !== 'string') return name
       if (provider === null || typeof provider !== 'object' || !guardedProviders.includes(provider.id)) return name
-      const state = states !== null && typeof states === 'object' ? states[model.id] : undefined
+      const state = states !== null && typeof states === 'object' ? states[modelId] : undefined
       // Rows in the model list only earn a dot once a priced call exists for them.
       if (placement === 'option' && state === undefined) return name
       const verdict = state === undefined ? 'unknown' : state.verdict

@@ -41,6 +41,10 @@ const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/
  */
 const GENERATION_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000, 30000, 45000, 60000, 60000]
 
+/** Transient metadata failures retry briefly; they are not a publication delay. */
+const TRANSIENT_RETRY_DELAYS_MS = [1000, 3000]
+const TRANSIENT_STATUS = new Set([429, 500, 502, 503, 504, 529])
+
 const DEFAULT_CONFIG = {
   /** OpenRouter API root. */
   baseUrl: 'https://openrouter.ai/api/v1',
@@ -190,8 +194,10 @@ export function apply(ctx, rawConfig) {
           timeoutMs: config.requestTimeoutMs,
         })
       } catch (error) {
-        const delay = GENERATION_RETRY_DELAYS_MS[attempt]
-        if (error?.status === 404 && delay !== undefined) {
+        const delay = error?.status === 404
+          ? GENERATION_RETRY_DELAYS_MS[attempt]
+          : TRANSIENT_STATUS.has(error?.status) ? TRANSIENT_RETRY_DELAYS_MS[attempt] : undefined
+        if (delay !== undefined) {
           await new Promise(resolve => setTimeout(resolve, delay))
           continue
         }
@@ -299,7 +305,8 @@ export function apply(ctx, rawConfig) {
   function handleEvent(session, event) {
     if (event === null || typeof event !== 'object' || event.type !== 'assistant/message') return
     const data = event.data
-    const message = data !== null && typeof data === 'object' ? data.message : undefined
+    if (data === null || typeof data !== 'object') return
+    const message = typeof data.message === 'object' ? data.message : undefined
     const source = message !== null && typeof message === 'object' ? message.source : undefined
     if (source === null || typeof source !== 'object' || source.kind !== 'model') return
     if (!config.providers.includes(source.provider)) return

@@ -1,5 +1,9 @@
 {
-  "title": "OpenRouter cost guard",
+  "meta": {
+    "title": "OpenRouter Cost Guard",
+    "description": "A green or red dot before the composer model name that warns when an OpenRouter call was routed to a provider priced at least twice the cheapest available provider for the same model.",
+    "detail": "README.md"
+  },
   "dot.cheapest": "cheapest",
   "dot.lastCall": "last call",
   "dot.unknown": "Cost guard: no data yet",

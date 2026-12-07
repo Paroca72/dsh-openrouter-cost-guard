@@ -139,6 +139,7 @@ test('a finished call becomes a red verdict on the read route', async () => {
     assert.equal(state.providerName, 'Pearl Research')
     assert.equal(state.usedCost, 0.00196212)
     assert.ok(Math.abs(state.ratio - 2.572) < 0.01)
+    assert.deepEqual(readStates(routes[0], 's1').value.providers, ['openrouter'])
   })
 })
 

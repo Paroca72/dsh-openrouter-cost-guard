@@ -4,6 +4,8 @@ A dot before the composer's model name that warns when OpenRouter routed a call
 to a provider that costs at least twice the cheapest comparable provider for the
 same model.
 
+![The dot before the model name: green, red and grey states](assets/states.png)
+
 - **Green, filled** — the last priced call cost less than twice the cheapest
   comparable provider.
 - **Red, donut** — the last priced call cost at least twice that baseline. The
@@ -14,15 +16,51 @@ same model.
 Hovering the dot shows the provider, the ratio, the call cost versus the cheapest
 route (with the baseline provider's name), and when that call happened.
 
-## Why
+## The problem
 
-OpenRouter's default provider routing balances price and latency. Occasionally
-it picks a provider several times more expensive than a cheaper, healthy
-alternative, and nothing in the conversation says so. The guard makes that
-visible after the fact. It never changes routing, retries a call, or blocks
-anything.
+OpenRouter routes one model across many providers, and its default (Standard)
+routing balances price, latency and availability. Most of the time that works
+out — in the session this plugin was built in, a 136k-token
+`deepseek/deepseek-v4.1-flash-1017` call was served by Pearl Research at
+`$0.00062338`, while the cheapest healthy endpoint (Tenstorrent) would have
+charged `$0.00046699` for the same tokens: 1.34×, entirely reasonable.
 
-## How the verdict is computed
+Occasionally it does not work out. The same model, same routing, a call served at
+almost three times the cheapest route — a difference that never shows up in the
+conversation:
+
+| | Prompt | Completion | Cost |
+|---|---|---|---|
+| Cheapest comparable endpoint | 27,267 tok | 1,087 tok | `$0.00076274` |
+| The call that actually ran | 27,267 tok | 1,087 tok | `$0.00196212` |
+
+That is 2.57× for identical work. On a chat turn it is fractions of a cent; over
+a working day of long contexts and reasoning tokens it is the difference between
+a bill you expected and one you did not. Nothing in the composer says which
+provider served the last call, so the only signal is the invoice at the end of
+the month — after the money is gone.
+
+There is a second, quieter problem: the naive comparison is *wrong*. OpenRouter
+keeps unavailable providers in its price list. On 2026-12-07 Sail Research was
+the cheapest row for this model (`$0.02`/`$0.20` per million tokens) while
+carrying `status: -5`, 0% twenty-four-hour uptime and no seat in the Standard
+routing table. Comparing against it made every legitimate call look 2.6× too
+expensive. A guard that cries wolf on healthy calls is worse than no guard, so
+the baseline is filtered before it is used (below).
+
+## The solution
+
+One marker, read-only, that answers a single question after every call: **did
+this call cost about as little as the cheapest route that could have served it?**
+
+The guard reads what OpenRouter already reports about the call, computes the
+ratio, and colours the dot. It never changes routing, never retries, and never
+blocks a request: it makes the bill visible while the conversation is still open,
+which is when you can still act on it.
+
+![How the verdict is computed](assets/verdict.png)
+
+### How the verdict is computed
 
 Every completed `assistant/message` produced by the `openrouter` route is
 inspected. The pi-ai adapter stores OpenRouter's generation id (`gen-…`) in the
@@ -40,16 +78,13 @@ in its context window, advertise tool support, and be priced on the same native
 token mix (cache hits at the cache-read price). Free endpoints are excluded,
 because doubling zero would make every paid call red.
 
-Availability matters: OpenRouter keeps unavailable providers out of its Standard
-routing pool while still listing their price. On 2026-12-07, Sail Research was
-the cheapest row in the raw endpoint list ($0.02/$0.20) but was flagged
-`status: -5`, 0% uptime, and absent from the model page's Standard routing list;
-including it made every legitimate Pearl Research call look 2.6× too expensive.
-The guard now skips those rows, so it compares against providers OpenRouter
-would actually route to.
+Availability is what separates this from a price-list diff: OpenRouter keeps
+unavailable providers out of its Standard routing pool while still listing their
+price. Skipping those rows is why a healthy call stays green.
 
 `ratio = total_cost / baseline`. The dot is green when `ratio < 2` (configurable)
-and red otherwise.
+and red otherwise. Every state carries the numbers it was built from, so the
+tooltip can always explain itself.
 
 ### Timing
 
@@ -90,7 +125,14 @@ The plugin is a bundle in a DSH profile. From the profile directory
 
 3. Reload the profile. With HMR enabled the composition applies live; otherwise
    restart DSH. The plugin appears in the Plugins list as **OpenRouter Cost
-   Guard**.
+   Guard**, not as its package name: the label comes from `meta.title` in
+   `locale/<language>.json`, and the row icon from the package's `icon` field
+   (or its exported `./icon`). That is why both are exported in `package.json`
+   and the locale files carry a `meta` block; without them DSH falls back to the
+   technical package name.
+
+Requires DSH `>=0.2.2-rc.1 <0.3.0-0` and the Web GUI (the dot lives in the
+composer's model label). Node.js 20 or newer.
 
 The API key is read through the credential seam under `apiKeyEnv` (default
 `OPENROUTER_API_KEY`), then from the launch environment. The value never reaches
@@ -111,7 +153,7 @@ profile patch to change it:
 |---|---|---|
 | `baseUrl` | `https://openrouter.ai/api/v1` | OpenRouter API root. |
 | `apiKeyEnv` | `OPENROUTER_API_KEY` | Credential reference used for the generation read. |
-| `providers` | `["openrouter"]` | DSH provider routes whose calls are read. |
+| `providers` | `["openrouter"]` | DSH provider routes whose calls are read and whose model labels carry the dot. |
 | `threshold` | `2` | The dot is red when the call costs at least this multiple of the cheapest route. |
 | `priceTtlMs` | `600000` | Endpoint-price cache lifetime (60 s – 24 h). |
 | `requestTimeoutMs` | `8000` | Deadline for one OpenRouter read. |
@@ -136,6 +178,18 @@ The read route (`GET /openrouter-cost-guard/state?sessionId=…`) is same-origin
 and local to the DSH Web server. It returns provider names and costs, never the
 API key.
 
+## Market listing
+
+The plugin is listed in the community registry that DSH's plugin market reads,
+[awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin):
+one entry file per plugin, picked up by
+[dshmarket.com](https://dshmarket.com) and
+[awesome-dsh-plugin.com](https://awesome-dsh-plugin.com) automatically.
+
+The storefront screenshots are declared in `screenshots.json` at the repository
+root, so they can be updated by pushing here instead of by a pull request to the
+registry.
+
 ## Development
 
 ```sh
@@ -144,10 +198,16 @@ node --test
 
 The suite covers price parsing and eligibility (including unavailable providers),
 the exact cost arithmetic on real recorded calls (including cache hits), the
-verdict boundary at 2×, config validation, and a Host integration run with
-OpenRouter stubbed at the fetch boundary (event → state → route).
+verdict boundary at 2×, config validation, the display metadata the GUI reads,
+and a Host integration run with OpenRouter stubbed at the fetch boundary
+(event → state → route).
 
-## Uninstall
+The figures in `assets/` are generated from their sibling HTML files with a
+headless Chromium, so they can be re-rendered after a change:
 
-Remove `dsh-openrouter-cost-guard` from the profile's `dsh.profile.bundles`
-(and its dependency), then run `pnpm install` or use the Plugins list.
+```sh
+chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
+  --window-size=1400,745 --screenshot=assets/states.png assets/states.html
+chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
+  --window-size=1400,640 --screenshot=assets/verdict.png assets/verdict.html
+```
