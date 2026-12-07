@@ -1,0 +1,7 @@
+# OpenRouter Cost Guard bundle patch: one Host row. The Client half is declared
+# by package.json's dsh.client and contributes the dot to the composer's model
+# label slot (conversation.input.model.label).
+- insert:
+    - id: openrouter-cost-guard
+      name: 'dsh-openrouter-cost-guard'
+      config: {}

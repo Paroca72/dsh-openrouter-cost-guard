@@ -1,0 +1,13 @@
+{
+  "title": "OpenRouter cost guard",
+  "dot.cheapest": "cheapest",
+  "dot.lastCall": "last call",
+  "dot.unknown": "Cost guard: no data yet",
+  "dot.unknown.no-key": "Cost guard: no OpenRouter API key",
+  "dot.unknown.no-generation-id": "Cost guard: this call reported no OpenRouter generation id",
+  "dot.unknown.generation-unavailable": "Cost guard: OpenRouter generation details are not available",
+  "dot.unknown.pricing-unavailable": "Cost guard: OpenRouter provider prices are not available",
+  "dot.unknown.byok": "Cost guard: BYOK call, price comparison unavailable",
+  "dot.unknown.no-endpoints": "Cost guard: no comparable provider prices",
+  "dot.unknown.cost-unavailable": "Cost guard: OpenRouter did not report this call cost"
+}

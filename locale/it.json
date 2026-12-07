@@ -1,0 +1,13 @@
+{
+  "title": "Guardia costi OpenRouter",
+  "dot.cheapest": "il minimo",
+  "dot.lastCall": "ultima chiamata",
+  "dot.unknown": "Guardia costi: nessun dato",
+  "dot.unknown.no-key": "Guardia costi: chiave API OpenRouter assente",
+  "dot.unknown.no-generation-id": "Guardia costi: la chiamata non ha restituito un id generazione OpenRouter",
+  "dot.unknown.generation-unavailable": "Guardia costi: dettagli della generazione OpenRouter non disponibili",
+  "dot.unknown.pricing-unavailable": "Guardia costi: prezzi dei provider OpenRouter non disponibili",
+  "dot.unknown.byok": "Guardia costi: chiamata BYOK, confronto prezzi non disponibile",
+  "dot.unknown.no-endpoints": "Guardia costi: nessun prezzo comparabile",
+  "dot.unknown.cost-unavailable": "Guardia costi: OpenRouter non ha riportato il costo della chiamata"
+}
