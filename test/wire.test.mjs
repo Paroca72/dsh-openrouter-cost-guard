@@ -107,3 +107,22 @@ test('install patches the process fetch and its disposer restores it', async () 
     globalThis.fetch = previous
   }
 })
+
+test('a request without routing still reports the parameters it carried', async () => {
+  const seen = []
+  const als = new AsyncLocalStorage()
+  const wire = createWire({
+    als,
+    matches: () => true,
+    resolve: () => undefined,
+    fetchImpl: async () => new Response('{}', { status: 200 }),
+    observe: event => seen.push(event),
+  })
+  await als.run({ sessionId: 's1', model: 'a/b' }, () => wire.request('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ model: 'a/b', tools: [], reasoning_effort: 'high', temperature: 0.2 }),
+  }))
+  const planned = seen.find(event => event.kind === 'planned')
+  assert.ok(planned, 'the request was observed')
+  assert.deepEqual(planned.params.sort(), ['reasoning', 'tools'])
+})

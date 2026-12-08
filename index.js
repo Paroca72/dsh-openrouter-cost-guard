@@ -237,6 +237,8 @@ export function apply(ctx, rawConfig) {
   const pending = new Map()
   /** sessionId → selected routing mode (absent means {@link DEFAULT_MODE}). */
   const modes = new Map()
+  /** sessionId → model → parameter names the last request carried. */
+  const seenParams = new Map()
   /** Carries the session/model of the call in flight down to the fetch wrapper. */
   const als = new AsyncLocalStorage()
 
@@ -376,6 +378,7 @@ export function apply(ctx, rawConfig) {
         endpoints,
         threshold: config.threshold,
         requestedModel: modelId,
+        requiredParams: paramsOf(sessionId, modelId),
         at,
       }))
     } finally {
@@ -442,6 +445,23 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** Record the parameter names one request carried, per session and model. */
+  function rememberParams(sessionId, model, params) {
+    if (typeof sessionId !== 'string' || typeof model !== 'string' || model === '') return
+    if (!Array.isArray(params)) return
+    let byModel = seenParams.get(sessionId)
+    if (byModel === undefined) {
+      byModel = new Map()
+      seenParams.set(sessionId, byModel)
+    }
+    byModel.set(model, params.filter(name => typeof name === 'string'))
+  }
+
+  /** The parameter names the last request for this session/model carried. */
+  function paramsOf(sessionId, model) {
+    return seenParams.get(sessionId)?.get(model)
+  }
+
   /** The mode a session currently routes with. */
   function modeOf(sessionId) {
     return normalizeMode(modes.get(sessionId))
@@ -476,14 +496,57 @@ export function apply(ctx, rawConfig) {
       } catch {
         return undefined
       }
-      const prefs = preferencesFor('cap', capFor(endpoints, config.threshold, config.minCandidates))
+      const prefs = preferencesFor('cap', capFor(endpoints, config.threshold, config.minCandidates, paramsOf(store.sessionId, store.model)))
       return prefs === undefined ? undefined : { prefs }
     }
     const prefs = preferencesFor(mode)
     return prefs === undefined ? undefined : { prefs }
   }
 
-  const wire = createWire({ als, matches: matchesGuarded, resolve: planFor })
+  /** Last observed request-seam activity, published on the state route for diagnosis. */
+  const wireStats = { entered: 0, planned: 0, withPrefs: 0, lastBodyKind: '', statuses: {}, lastUrl: '', lastAt: 0, bySession: {} }
+  const wire = createWire({
+    als,
+    matches: matchesGuarded,
+    resolve: planFor,
+    observe(event) {
+      try {
+        if (event.kind === 'enter') {
+          wireStats.entered += 1
+          wireStats.lastUrl = event.url.slice(0, 140)
+          wireStats.lastAt = Date.now()
+          if (typeof event.sessionId === 'string' && event.url.endsWith('/chat/completions')) {
+            const row = wireStats.bySession[event.sessionId] ?? { calls: 0, injected: 0, lastPrefs: '', models: {} }
+            row.calls += 1
+            row.models[String(event.model)] = (row.models[String(event.model)] ?? 0) + 1
+            if (Array.isArray(event.params)) row.lastParams = event.params
+            wireStats.bySession[event.sessionId] = row
+          }
+        } else if (event.kind === 'planned') {
+          wireStats.planned += 1
+          rememberParams(event.sessionId, event.model, event.params)
+          wireStats.lastBodyKind = String(event.bodyKind)
+          wireStats.lastPrefs = event.prefs === true
+          wireStats.lastApplied = event.applied === true
+          if (event.applied === true) {
+            wireStats.withPrefs += 1
+            const row = wireStats.bySession[event.sessionId]
+            if (row !== undefined) {
+              row.injected += 1
+              row.lastPrefs = String(event.prefsJson ?? '')
+              row.lastBodyKeys = String(event.bodyKeys ?? '')
+              row.lastBodyModel = String(event.bodyModel ?? '')
+              row.lastBodyProvider = String(event.bodyProvider ?? '')
+            }
+          }
+        } else if (event.kind === 'response') {
+          wireStats.statuses[event.status] = (wireStats.statuses[event.status] ?? 0) + 1
+        }
+      } catch {
+        // A diagnostic must never break the request.
+      }
+    },
+  })
   ctx.effect(() => wire.install(), 'openrouter-cost-guard: request seam')
 
   /**
@@ -565,6 +628,7 @@ export function apply(ctx, rawConfig) {
     seeded.delete(session.id)
     pending.delete(session.id)
     modes.delete(session.id)
+    seenParams.delete(session.id)
   })
 
   ctx.effect(() => ctx.webServer.register({
@@ -593,6 +657,7 @@ export function apply(ctx, rawConfig) {
             mode: modeOf(sessionId),
             modes: [...MODES],
             configSchema: configSchemaKind,
+            wire: { ...wireStats, statuses: { ...wireStats.statuses } },
             ...schemasteryError === undefined ? {} : { configDiagnostic: schemasteryError },
           },
         })

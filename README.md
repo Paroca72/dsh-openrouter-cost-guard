@@ -168,6 +168,17 @@ prompt cache, so on a long conversation Floor/Auto can cost more than the routin
 saves; and this seam depends on the request format, which is why `routing: false`
 turns it off completely and leaves every call on OpenRouter's default.
 
+One caveat measured on live agent sessions: with tools in the request, OpenRouter
+may try the cheapest advertised endpoint and fall back when it does not answer in
+time — Sail Research is frequently throttled on its shared pool, and two
+identical requests minutes apart selected Sail once and Wafer the other time. The
+call then really costs what Wafer charges, so a red dot under Floor or Auto is
+reporting a fallback, not a price-list mismatch. The baseline is restricted to
+endpoints that advertise every parameter the request carried, so a provider that
+cannot accept the request never sets it; a provider that accepts the request but
+fails to answer is invisible to `/generation` and only shows up as the fallback
+price.
+
 ## Install
 
 The plugin is a bundle in a DSH profile. From the profile directory

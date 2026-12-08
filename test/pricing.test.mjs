@@ -96,3 +96,19 @@ test('verdictOf is green below the threshold and red at it', () => {
   assert.equal(verdictOf(undefined, 1, 2), 'unknown')
   assert.equal(verdictOf(1, undefined, 2), 'unknown')
 })
+
+test('the baseline skips an endpoint that cannot accept the request parameters', () => {
+  const bare = [
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000002', completion: '0.0000002' } },
+    { provider_name: 'Wafer', status: 0, uptime_last_1d: 100, supported_parameters: ['tools', 'reasoning'], pricing: { prompt: '0.000000036', completion: '0.0000005' } },
+  ]
+  const tokens = { prompt: 1000, completion: 100, cached: 0 }
+  assert.equal(cheapestEndpoint(bare, tokens).endpoint.provider_name, 'Sail')
+  assert.equal(cheapestEndpoint(bare, tokens, ['reasoning']).endpoint.provider_name, 'Wafer')
+})
+
+test('an advert with no supported parameters stays comparable', () => {
+  const tokens = { prompt: 10, completion: 1, cached: 0 }
+  const endpoints = [{ provider_name: 'Unknown', status: 0, pricing: { prompt: '0.00000001', completion: '0.0000001' } }]
+  assert.equal(cheapestEndpoint(endpoints, tokens, ['reasoning']).endpoint.provider_name, 'Unknown')
+})

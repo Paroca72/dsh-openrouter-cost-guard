@@ -59,3 +59,11 @@ test('unavailable and tool-less endpoints cannot anchor the ceiling', () => {
   ]
   assert.equal(capFor(onlyOneHealthy, 2, 3), undefined)
 })
+
+test('the ceiling ignores a provider that cannot accept the request parameters', () => {
+  const withoutReasoning = endpoints.map((endpoint, index) => index === 0
+    ? { ...endpoint, supported_parameters: ['tools'] }
+    : { ...endpoint, supported_parameters: ['tools', 'reasoning'] })
+  // Sail/A is excluded, so the widened ceiling has to reach D to leave three.
+  assert.deepEqual(capFor(withoutReasoning, 2, 3, ['reasoning']), { prompt: 0.5, completion: 2 })
+})
