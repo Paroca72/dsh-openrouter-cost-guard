@@ -1,6 +1,6 @@
 {
   "name": "dsh-openrouter-cost-guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A green/red dot before the composer model name that warns when an OpenRouter call was routed to a provider priced at least twice the cheapest available provider for the same model.",
   "license": "MIT",
   "type": "module",
@@ -49,5 +49,8 @@
         "@deepseek-ai/dsh-client-ui-model-selection"
       ]
     }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
   }
 }

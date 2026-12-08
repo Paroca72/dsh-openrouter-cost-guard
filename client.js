@@ -1,20 +1,20 @@
 /**
  * OpenRouter Cost Guard — Client half.
  *
- * Contributes one non-interactive dot to the composer model label
- * (`conversation.input.model.label`), before the model name:
+ * Two contributions to the composer:
  *
- *  - green, filled: the last call cost less than twice the cheapest comparable
- *    provider for the same model;
- *  - red, donut: the last call cost at least twice that baseline (the extra
- *    white ring keeps the state readable without relying on colour alone);
- *  - grey, hollow: no priced call is known yet.
+ *  - 'conversation.input.model.label': one non-interactive dot before the model
+ *    name. Green: the last call cost less than twice the cheapest comparable
+ *    provider; red: at least twice; grey: no priced call yet. The dot only
+ *    appears while the session routes with 'standard' or 'auto', because in a
+ *    mode the person chose (nitro, floor, cap) a price verdict would judge a
+ *    deliberate choice.
+ *  - 'conversation.input.model.options': the Routing row, which selects the
+ *    mode and saves it through the Host.
  *
- * State comes from the Host route `/openrouter-cost-guard/state` and is polled
+ * State comes from the Host route '/openrouter-cost-guard/state' and is polled
  * while this session is running or a call is still waiting for OpenRouter's
- * metadata, so an idle composer with no pending call does no network work. The element stays inside the slot contract: it
- * renders content only, never takes clicks, and leaves search, focus, and the
- * trigger's accessibility text to the model selector.
+ * metadata, so an idle composer with no pending call does no network work.
  *
  * React arrives from the browser module table; no Harness client package is
  * imported directly.
@@ -26,9 +26,12 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const ROUTE = '/openrouter-cost-guard/state'
+    const MODE_ROUTE = '/openrouter-cost-guard/mode'
     const POLL_MS = 2000
     /** Provider routes whose labels carry the dot; the Host reports its configured list. */
     let guardedProviders = ['openrouter']
+
+    const MODES = ['standard', 'nitro', 'floor', 'cap', 'auto']
 
     const DICTS = {
       en: {
@@ -42,6 +45,14 @@ window.__ModuleLoader__.load({
         'dot.unknown.byok': 'Cost guard: BYOK call, price comparison unavailable',
         'dot.unknown.no-endpoints': 'Cost guard: no comparable provider prices',
         'dot.unknown.cost-unavailable': 'Cost guard: OpenRouter did not report this call cost',
+        'routing.label': 'Routing',
+        'routing.hint': 'How OpenRouter picks the provider for this session. Standard is OpenRouter default routing; Floor always takes the cheapest; Cap bounds the price; Auto moves to Floor while the dot is red.',
+        'routing.standard': 'Standard (default)',
+        'routing.nitro': 'Nitro (throughput)',
+        'routing.floor': 'Floor (cheapest)',
+        'routing.cap': 'Cap (price ceiling)',
+        'routing.auto': 'Auto (switch on red)',
+        'routing.failed': 'Routing could not be saved',
       },
       it: {
         'dot.cheapest': 'il minimo disponibile',
@@ -54,17 +65,25 @@ window.__ModuleLoader__.load({
         'dot.unknown.byok': 'Guardia costi: chiamata BYOK, confronto prezzi non disponibile',
         'dot.unknown.no-endpoints': 'Guardia costi: nessun prezzo comparabile',
         'dot.unknown.cost-unavailable': 'Guardia costi: OpenRouter non ha riportato il costo della chiamata',
+        'routing.label': 'Routing',
+        'routing.hint': 'Come OpenRouter sceglie il provider per questa sessione. Standard è il routing predefinito; Floor prende sempre il più economico; Cap mette un tetto al prezzo; Auto passa a Floor finché il pallino è rosso.',
+        'routing.standard': 'Standard (predefinito)',
+        'routing.nitro': 'Nitro (velocità)',
+        'routing.floor': 'Floor (più economico)',
+        'routing.cap': 'Cap (tetto di prezzo)',
+        'routing.auto': 'Auto (cambia sul rosso)',
+        'routing.failed': 'Impossibile salvare il routing',
       },
     }
 
-    /** Language chosen by the GUI (the locale plugin writes `<html lang>`). */
+    /** Language chosen by the GUI (the locale plugin writes html lang). */
     function language() {
       const tag = typeof document !== 'undefined' ? String(document.documentElement.lang ?? '') : ''
       const primary = tag.toLowerCase().split('-')[0]
       return DICTS[primary] === undefined ? 'en' : primary
     }
 
-    /** Translate one dot string, falling back to English and then to the key. */
+    /** Translate one string, falling back to English and then to the key. */
     function t(key) {
       const lang = language()
       return (DICTS[lang] && DICTS[lang][key]) ?? DICTS.en[key] ?? key
@@ -80,6 +99,7 @@ window.__ModuleLoader__.load({
           sessionId,
           states: undefined,
           pending: false,
+          mode: 'auto',
           listeners: new Set(),
           pollers: new Set(),
           timer: null,
@@ -90,8 +110,13 @@ window.__ModuleLoader__.load({
       return store
     }
 
+    /** Wake every mounted reader of this store. */
+    function notify(store) {
+      for (const listener of store.listeners) listener(store)
+    }
+
     /**
-     * Keep one poll running exactly while a mounted label needs it: the session
+     * Keep one poll running exactly while a mounted reader needs it: the session
      * is running, or a call is still waiting for OpenRouter's metadata.
      */
     function syncTimer(store) {
@@ -104,14 +129,14 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Read the session's current verdicts; failures keep the last known state. */
+    /** Read the session's current verdicts and mode; failures keep the last known state. */
     async function refresh(sessionId) {
       if (typeof sessionId !== 'string' || sessionId === '') return
       const store = storeFor(sessionId)
       if (store.inflight) return
       store.inflight = true
       try {
-        const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, {
+        const response = await fetch(ROUTE + '?sessionId=' + encodeURIComponent(sessionId), {
           headers: { accept: 'application/json' },
           cache: 'no-store',
         })
@@ -120,10 +145,11 @@ window.__ModuleLoader__.load({
         if (body === null || typeof body !== 'object' || body.ok !== true || body.value === null || typeof body.value !== 'object') return
         store.states = body.value.states ?? {}
         store.pending = body.value.pending === true
+        if (typeof body.value.mode === 'string' && MODES.includes(body.value.mode)) store.mode = body.value.mode
         if (Array.isArray(body.value.providers) && body.value.providers.length > 0) {
           guardedProviders = body.value.providers.filter(provider => typeof provider === 'string' && provider !== '')
         }
-        for (const listener of store.listeners) listener(store.states)
+        notify(store)
       } catch {
         // A transient read failure must not clear a known verdict.
       } finally {
@@ -132,15 +158,35 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Subscribe one label instance; `running` drives the shared poll. */
-    function useGuardStates(sessionId, running) {
+    /** Save one session's routing mode, updating the composer immediately. */
+    async function saveMode(sessionId, mode) {
+      if (typeof sessionId !== 'string' || sessionId === '' || !MODES.includes(mode)) return
       const store = storeFor(sessionId)
-      const [states, setStates] = React.useState(store.states)
+      const previous = store.mode
+      store.mode = mode
+      notify(store)
+      try {
+        const response = await fetch(MODE_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, mode }),
+        })
+        if (!response.ok) throw new Error(t('routing.failed'))
+      } catch {
+        store.mode = previous
+        notify(store)
+      }
+    }
+
+    /** Subscribe one reader; running drives the shared poll. */
+    function useGuardStore(sessionId, running) {
+      const store = storeFor(sessionId)
+      const [, setVersion] = React.useState(0)
 
       React.useEffect(() => {
-        const listener = next => setStates(next)
+        const listener = () => setVersion(current => current + 1)
         store.listeners.add(listener)
-        setStates(store.states)
+        setVersion(current => current + 1)
         refresh(sessionId)
         return () => {
           store.listeners.delete(listener)
@@ -164,7 +210,7 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, running])
 
-      return states
+      return store
     }
 
     /** Format a dollar amount small enough to need fractional cents. */
@@ -176,7 +222,7 @@ window.__ModuleLoader__.load({
           maximumFractionDigits: 8,
         }).format(value)
       } catch {
-        return `$${value}`
+        return '$' + value
       }
     }
 
@@ -195,22 +241,22 @@ window.__ModuleLoader__.load({
     function describe(state) {
       if (state === undefined) return t('dot.unknown')
       if (state.verdict === 'unknown') {
-        const key = `dot.unknown.${state.reason ?? 'generic'}`
+        const key = 'dot.unknown.' + (state.reason ?? 'generic')
         return DICTS[language()]?.[key] ?? DICTS.en[key] ?? t('dot.unknown')
       }
       const ratio = typeof state.ratio === 'number'
-        ? `${state.ratio.toFixed(2)}×`
+        ? state.ratio.toFixed(2) + '×'
         : '∞×'
-      const parts = [state.providerName ?? 'OpenRouter', `${ratio} ${t('dot.cheapest')}`]
+      const parts = [state.providerName ?? 'OpenRouter', ratio + ' ' + t('dot.cheapest')]
       if (typeof state.usedCost === 'number' && typeof state.baselineCost === 'number') {
         const baseline = state.baselineProvider === null || state.baselineProvider === undefined
           ? money(state.baselineCost)
-          : `${money(state.baselineCost)} (${state.baselineProvider})`
-        parts.push(`${money(state.usedCost)} vs ${baseline}`)
+          : money(state.baselineCost) + ' (' + state.baselineProvider + ')'
+        parts.push(money(state.usedCost) + ' vs ' + baseline)
       }
       if (typeof state.at === 'number') {
         const stamp = time(state.at)
-        if (stamp !== '') parts.push(`${t('dot.lastCall')} ${stamp}`)
+        if (stamp !== '') parts.push(t('dot.lastCall') + ' ' + stamp)
       }
       return parts.join(' · ')
     }
@@ -231,19 +277,26 @@ window.__ModuleLoader__.load({
       return { ...base, background: 'transparent', boxShadow: 'inset 0 0 0 1.5px #9ca3af' }
     }
 
+    /** Whether a price verdict is meaningful for the selected mode. */
+    function dotApplies(mode) {
+      return mode === 'standard' || mode === 'auto'
+    }
+
     /**
      * The model label contribution: dot + catalog name for this exact model.
-     * Only configured provider routes carry the dot; every other provider keeps
-     * its plain catalog name.
+     * Only configured provider routes carry the dot, and only while the session
+     * routes with a mode whose price verdict is meaningful.
      */
     function ModelLabel(props) {
       const { provider, model, placement, sessionId, useSession } = props
       const running = typeof useSession === 'function' ? useSession(snapshot => snapshot.running === true) === true : false
-      const states = useGuardStates(sessionId, running)
+      const store = useGuardStore(sessionId, running)
+      const states = store.states
       const name = model !== null && typeof model === 'object' ? model.name ?? '' : ''
       const modelId = model !== null && typeof model === 'object' && typeof model.id === 'string' ? model.id : undefined
       if (typeof modelId !== 'string') return name
       if (provider === null || typeof provider !== 'object' || !guardedProviders.includes(provider.id)) return name
+      if (!dotApplies(store.mode)) return name
       const state = states !== null && typeof states === 'object' ? states[modelId] : undefined
       // Rows in the model list only earn a dot once a priced call exists for them.
       if (placement === 'option' && state === undefined) return name
@@ -263,12 +316,61 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** The Routing row: a labelled select saved per session. */
+    function RoutingRow(props) {
+      const { sessionId, locked, setMode, useSession } = props
+      const running = typeof useSession === 'function' ? useSession(snapshot => snapshot.running === true) === true : false
+      const store = useGuardStore(sessionId, running)
+      return h(
+        'div',
+        {
+          title: t('routing.hint'),
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '8px 2px',
+            fontSize: 13,
+            color: 'inherit',
+          },
+        },
+        h('span', { key: 'label' }, t('routing.label')),
+        h(
+          'select',
+          {
+            key: 'select',
+            value: MODES.includes(store.mode) ? store.mode : 'auto',
+            disabled: locked === true,
+            'aria-label': t('routing.label'),
+            onChange: event => { void setMode(event.target.value) },
+            style: {
+              font: 'inherit',
+              fontSize: 12,
+              padding: '4px 6px',
+              borderRadius: 8,
+              border: '1px solid rgba(127,127,127,0.35)',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: locked === true ? 'default' : 'pointer',
+            },
+          },
+          MODES.map(mode => h('option', { key: mode, value: mode }, t('routing.' + mode))),
+        ),
+      )
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.model.label', () => ctx.slots.register({
           name: 'conversation.input.model.label',
         }, ModelLabel))
+        ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'openrouter-routing',
+          inject: sessionId => ({ setMode: mode => saveMode(sessionId, mode) }),
+        }, RoutingRow))
       },
     }
   },

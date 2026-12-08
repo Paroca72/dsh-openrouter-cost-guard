@@ -98,6 +98,76 @@ retry schedule and the Client keeps polling while a call is pending, so the dot
 turns as soon as the record exists. The tooltip's "last call" time makes a
 stale verdict visible. A verdict is never invented from list prices alone.
 
+## Routing modes
+
+The model menu gains a **Routing** row. It selects how OpenRouter picks the
+provider for this session, and the choice is saved per session on the Host.
+**Auto is the default**: a session starts on OpenRouter's routing and moves to
+Floor as soon as the last priced call comes back red.
+
+| Choice | What the request asks OpenRouter for | What actually changes | Dot |
+|---|---|---|---|
+| **Standard** | nothing: no `provider` field at all | OpenRouter default routing, which weighs cache-adjusted effective price, time to first token, throughput, reliability and 429s over the last ~30 minutes. The cheapest provider is not necessarily chosen: a provider 1.3× more expensive but faster can win. | green / red |
+| **Nitro** | `sort: "throughput"`, `require_parameters: true`, `allow_fallbacks: true` | every request is served by the highest-throughput endpoint, whatever it costs — often several times the cheapest route. Tools and the rest of the request are still supported. | hidden |
+| **Floor** | `sort: "price"`, `require_parameters: true`, `allow_fallbacks: true` | every request is served by the cheapest capable endpoint; on failure OpenRouter retries down the same price order, so a dead cheapest provider costs a retry, not the call. | hidden |
+| **Cap** | `max_price: { prompt, completion }` in dollars per million tokens, no sort | default routing inside a ceiling: no provider priced above it can be picked. The ceiling starts at cheapest × `threshold`, widens to the cheapest candidate that still leaves `minCandidates` providers, and is not applied at all when the catalog cannot supply that many. A `404` (nothing fits) or `429` (the only candidate did not answer) is retried once without the ceiling. | hidden |
+| **Auto** | Standard while the last verdict is green, Floor while it is red | the routing follows the dot: one red call moves the next request to the cheapest provider, the first green call moves it back. Mode changes apply from the next call; there is no cooldown, so a provider that is red on Standard one minute and healthy the next can alternate. | green / red |
+
+The mode is stored per session, so two conversations can run different
+routing at the same time — the Host attaches the session to the outgoing request
+through the `llm/stream` waterfall, not through a global switch.
+
+The dot disappears in the modes the person chose: a price verdict there would
+judge a deliberate choice (Nitro buys speed, Floor is already the cheapest).
+Auto keeps it, because that dot is what drives the switch.
+
+Every request the plugin routes also opts into
+`X-OpenRouter-Metadata: enabled`, so OpenRouter returns its decision with the
+response (`selected` provider, the eligible endpoints, the attempt number).
+
+The shapes it writes, exactly:
+
+```jsonc
+// Floor
+"provider": { "sort": "price", "require_parameters": true, "allow_fallbacks": true }
+
+// Nitro
+"provider": { "sort": "throughput", "require_parameters": true, "allow_fallbacks": true }
+
+// Cap — no sort, so default routing still balances speed inside the ceiling
+"provider": {
+  "require_parameters": true,
+  "allow_fallbacks": true,
+  "max_price": { "prompt": 0.06, "completion": 0.3 }   // $ per million tokens
+}
+
+// Standard, and Auto while green
+// (no "provider" field: the request leaves the Host exactly as it was built)
+```
+
+### How the choice reaches the request
+
+DSH has no routing field in the call contract — a loop-built request is
+deep-frozen before adapters see it, and pi-ai's `openRouterRouting` compat field
+is withheld from profile config. The Host therefore applies the mode through one
+narrow fetch wrapper: it only touches URLs under the configured `baseUrl` that
+end in `/chat/completions`, only rewrites a JSON string body, and hands every
+other request through untouched. The session/model of the call in flight comes
+from the `llm/stream` waterfall through an `AsyncLocalStorage`, which is what
+lets two sessions run with different modes at the same time.
+
+The ceiling is taken from the same endpoint adverts the dot compares against:
+the cheapest comparable endpoint times the threshold, widened to the cheapest
+candidate that leaves at least three comparable providers — a ceiling that
+admits a single provider turns a cheap call into a failed one when that provider
+rate-limits. A request rejected with `404` (nothing fits the ceiling) or `429`
+(the only candidate did not answer) is retried once without the ceiling.
+
+Two limits worth knowing: switching provider invalidates the provider-side
+prompt cache, so on a long conversation Floor/Auto can cost more than the routing
+saves; and this seam depends on the request format, which is why `routing: false`
+turns it off completely and leaves every call on OpenRouter's default.
+
 ## Install
 
 The plugin is a bundle in a DSH profile. From the profile directory
@@ -162,12 +232,19 @@ profile patch to change it:
 | `priceTtlMs` | `600000` | Endpoint-price cache lifetime (60 s – 24 h). |
 | `requestTimeoutMs` | `8000` | Deadline for one OpenRouter read. |
 | `seedWindow` | `5000` | Trailing session events scanned for a call made before the plugin loaded. |
+| `minCandidates` | `3` | Fewest comparable providers the price ceiling must leave; below this the ceiling is not applied. |
+
+Every key above is editable from **Settings → Plugins → OpenRouter Cost Guard**:
+the Host projects the plugin's `Config` schema into a form. The routing mode is
+not a plugin setting — it belongs to the session and lives in the composer's
+model menu.
+| `routing` | `true` | Apply the selected routing mode to OpenRouter requests; `false` keeps every call on OpenRouter's default routing. |
 
 ## What it is not
 
-- **Not preventive.** The money is already spent when the dot turns red.
-  Blocking would mean changing the request (`provider.max_price`, explicit
-  sorting), which this plugin deliberately does not do.
+- **Not preventive in Standard.** The money is already spent when the dot turns
+  red. Only the `cap` and `floor` modes change the request, and only because you
+  selected them.
 - **Not live.** OpenRouter's call metadata is published with a delay; the dot
   reflects the last priced call.
 - **Not a spend total.** The dot compares one call's provider price. Token
@@ -203,8 +280,11 @@ node --test
 The suite covers price parsing and eligibility (including unavailable providers),
 the exact cost arithmetic on real recorded calls (including cache hits), the
 verdict boundary at 2×, config validation, the display metadata the GUI reads,
-and a Host integration run with OpenRouter stubbed at the fetch boundary
-(event → state → route).
+the routing modes and their request preferences, the price ceiling widening and
+its refusal when too few candidates exist, the fetch seam (metadata header,
+provider injection, pass-through, and the 404/429 ceiling retry), and a Host
+integration run with OpenRouter stubbed at the fetch boundary
+(event → state → route → mode persistence).
 
 The figures in `assets/` are generated from their sibling HTML files with a
 headless Chromium, so they can be re-rendered after a change:

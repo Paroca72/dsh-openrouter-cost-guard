@@ -200,3 +200,34 @@ test('a canonical generation model falls back to the requested model endpoints',
     assert.equal(state.verdict, 'expensive')
   })
 })
+
+test('the routing mode is read and saved per session', async () => {
+  const credentials = { resolve: async () => ({ value: 'sk-test', source: 'test' }) }
+  const { ctx, routes } = createContext({ credentials })
+  apply(ctx, {})
+
+  const stateRoute = routes.find(route => route.path === '/openrouter-cost-guard/state')
+  const modeRoute = routes.find(route => route.path === '/openrouter-cost-guard/mode')
+  assert.ok(stateRoute, 'state route registered')
+  assert.ok(modeRoute, 'mode route registered')
+
+  const initial = readStates(stateRoute, 's9')
+  assert.equal(initial.value.mode, 'auto')
+  assert.deepEqual(initial.value.modes, ['standard', 'nitro', 'floor', 'cap', 'auto'])
+
+  const post = async (body) => {
+    const req = (async function* () { yield Buffer.from(JSON.stringify(body)) })()
+    req.method = 'POST'
+    const res = makeRes()
+    await modeRoute.handler(req, res)
+    return res
+  }
+
+  const saved = await post({ sessionId: 's9', mode: 'floor' })
+  assert.equal(saved.out.status, 200)
+  assert.equal(readStates(stateRoute, 's9').value.mode, 'floor')
+
+  const rejected = await post({ sessionId: 's9', mode: 'turbo' })
+  assert.equal(rejected.out.status, 400)
+  assert.equal(readStates(stateRoute, 's9').value.mode, 'floor')
+})

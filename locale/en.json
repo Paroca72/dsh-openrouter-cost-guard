@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "OpenRouter Cost Guard",
-    "description": "A green or red dot before the composer model name that warns when an OpenRouter call was routed to a provider priced at least twice the cheapest available provider for the same model.",
+    "description": "A green or red dot before the composer model name that warns when an OpenRouter call was routed to a provider priced at least twice the cheapest available provider for the same model, plus a per-session routing selector (Standard, Nitro, Floor, Cap, Auto).",
     "detail": "README.md"
   },
   "dot.cheapest": "cheapest",

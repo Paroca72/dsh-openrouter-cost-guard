@@ -9,14 +9,22 @@
  * token mix, and publishes one verdict per session/model over a same-origin
  * route. The Client half draws it as a dot before the composer's model name.
  *
- * The Host reads only: the plugin never alters a request, a route, or a model
- * call. It adds no model-visible content.
+ * The guard never adds model-visible content. When the person selects a routing
+ * mode other than `standard`, the Host adds OpenRouter's own provider
+ * preferences (and a price ceiling for `cap`) to the outgoing request through
+ * a narrow fetch wrapper; `standard` sends the request exactly as it is. Every
+ * guarded call also opts into OpenRouter's router metadata so the verdict can be
+ * read from the response instead of waiting for the generation record.
  *
  * @module dsh-openrouter-cost-guard
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createRequire } from 'node:module'
 import { buildGuardState, unknownState } from './lib/guard.js'
 import { fetchGeneration, fetchModelEndpoints } from './lib/openrouter.js'
 import { splitModelId } from './lib/pricing.js'
+import { DEFAULT_MODE, MODES, capFor, effectiveMode, normalizeMode, preferencesFor } from './lib/routing.js'
+import { createWire } from './lib/wire.js'
 
 /** Loader row name; the patch inserts this plugin under the same id. */
 export const name = 'openrouter-cost-guard'
@@ -29,6 +37,12 @@ export const inject = ['webServer', 'sessions']
 
 /** Same-origin read route the Client half polls. */
 const ROUTE = '/openrouter-cost-guard/state'
+
+/** Same-origin write route the routing row uses to persist one session's mode. */
+const MODE_ROUTE = '/openrouter-cost-guard/mode'
+
+/** Largest accepted mode body: one session id and one mode name. */
+const MODE_BODY_LIMIT = 4096
 
 /** Shape an OpenRouter generation id may have before it is sent back to the API. */
 const GENERATION_ID = /^gen-[0-9A-Za-z-]+$/
@@ -60,6 +74,10 @@ const DEFAULT_CONFIG = {
   requestTimeoutMs: 8000,
   /** How many trailing session events the first read scans for an existing call. */
   seedWindow: 5000,
+  /** Whether selected routing modes reach OpenRouter; false keeps every call on its default routing. */
+  routing: true,
+  /** Fewest comparable providers the price ceiling must leave before it is applied. */
+  minCandidates: 3,
 }
 
 /**
@@ -119,11 +137,49 @@ export function normalizeConfig(value) {
     }
     config.seedWindow = raw.seedWindow
   }
+  if (raw.routing !== undefined && raw.routing !== null) {
+    if (typeof raw.routing !== 'boolean') throw new Error('routing must be a boolean')
+    config.routing = raw.routing
+  }
+  if (raw.minCandidates !== undefined && raw.minCandidates !== null) {
+    if (!Number.isInteger(raw.minCandidates) || raw.minCandidates < 1 || raw.minCandidates > 20) {
+      throw new Error('minCandidates must be an integer from 1 to 20')
+    }
+    config.minCandidates = raw.minCandidates
+  }
   return config
 }
 
-/** Cordis accepts a Standard Schema; this hand-written one needs no dependency. */
-export const Config = {
+/**
+ * Harness schemastery, when this deployment ships it.
+ *
+ * The plugin settings page can only draw a form for a native schemastery graph
+ * (the Host projects it into JSON Schema); a hand-written Standard Schema
+ * validates but draws nothing. The import is optional so the plugin also loads
+ * in a deployment that does not have the package — it then keeps the plain
+ * validator and its parameters stay editable through the profile patch.
+ */
+let schemastery
+let schemasteryError
+try {
+  // Resolved synchronously: the package ships a CJS build, and a top-level await
+  // would make this Host module asynchronous for every loader that imports it.
+  const loaded = createRequire(import.meta.url)('@deepseek-ai/schemastery')
+  const factory = typeof loaded?.object === 'function'
+    ? loaded
+    : loaded?.default !== null && typeof loaded?.default?.object === 'function' ? loaded.default : undefined
+  schemastery = factory
+  if (factory === undefined) schemasteryError = 'schemastery loaded without a schema factory'
+} catch (error) {
+  schemastery = undefined
+  schemasteryError = error instanceof Error ? error.message : String(error)
+}
+
+/** How the Host can read this plugin's configuration: a form, or values only. */
+export const configSchemaKind = schemastery === undefined ? 'plain' : 'native'
+
+/** Validator used when the Harness carries no schemastery. */
+const PLAIN_CONFIG = {
   '~standard': {
     version: 1,
     vendor: 'openrouter-cost-guard',
@@ -136,6 +192,28 @@ export const Config = {
     },
   },
 }
+
+/** Every editable parameter, with the default {@link normalizeConfig} applies. */
+export const Config = schemastery === undefined ? PLAIN_CONFIG : schemastery.object({
+  threshold: schemastery.number().default(DEFAULT_CONFIG.threshold).min(1.0001)
+    .description('The dot turns red when the last call costs at least this multiple of the cheapest comparable route.'),
+  minCandidates: schemastery.number().default(DEFAULT_CONFIG.minCandidates).min(1).max(20).step(1)
+    .description('Fewest comparable providers the price ceiling must leave; below this the ceiling is not applied.'),
+  routing: schemastery.boolean().default(DEFAULT_CONFIG.routing)
+    .description('Apply the selected routing mode to OpenRouter requests. Off keeps every call on OpenRouter default routing.'),
+  baseUrl: schemastery.string().default(DEFAULT_CONFIG.baseUrl).pattern(/^https?:\/\//)
+    .description('OpenRouter API root.'),
+  apiKeyEnv: schemastery.string().default(DEFAULT_CONFIG.apiKeyEnv)
+    .description('Credential reference used to read generation metadata (never sent to the browser).'),
+  providers: schemastery.array(schemastery.string()).default(DEFAULT_CONFIG.providers)
+    .description('DSH provider routes whose calls are read and whose model labels carry the dot.'),
+  priceTtlMs: schemastery.number().default(DEFAULT_CONFIG.priceTtlMs).min(60000).max(86400000).step(1000)
+    .description('How long one model endpoint-price list stays cached, in milliseconds.'),
+  requestTimeoutMs: schemastery.number().default(DEFAULT_CONFIG.requestTimeoutMs).min(1000).max(30000).step(500)
+    .description('Deadline for one OpenRouter read, in milliseconds.'),
+  seedWindow: schemastery.number().default(DEFAULT_CONFIG.seedWindow).min(0).max(50000).step(500)
+    .description('Trailing session events scanned for a call made before the plugin loaded.'),
+}).description('OpenRouter cost guard')
 
 /**
  * Plugin entry: read every finished OpenRouter call and publish one verdict per
@@ -157,6 +235,10 @@ export function apply(ctx, rawConfig) {
   const seeded = new Set()
   /** sessionId → number of calls still waiting for OpenRouter's metadata. */
   const pending = new Map()
+  /** sessionId → selected routing mode (absent means {@link DEFAULT_MODE}). */
+  const modes = new Map()
+  /** Carries the session/model of the call in flight down to the fetch wrapper. */
+  const als = new AsyncLocalStorage()
 
   const log = (message) => {
     try {
@@ -360,6 +442,105 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** The mode a session currently routes with. */
+  function modeOf(sessionId) {
+    return normalizeMode(modes.get(sessionId))
+  }
+
+  /** Whether one absolute URL is the guarded OpenRouter chat endpoint. */
+  function matchesGuarded(url) {
+    try {
+      const target = new URL(url)
+      const base = new URL(config.baseUrl)
+      return target.host === base.host && target.pathname.endsWith('/chat/completions')
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Resolve the routing plan for the call in flight.
+   *
+   * The plan is read here, not at selection time, because `auto` depends on the
+   * last verdict and `cap` on prices that may still be loading.
+   */
+  async function planFor(store) {
+    if (!config.routing) return undefined
+    const verdict = states.get(store.sessionId)?.get(store.model)?.verdict
+    const mode = effectiveMode(modeOf(store.sessionId), verdict)
+    if (mode === 'standard') return undefined
+    if (mode === 'cap') {
+      let endpoints
+      try {
+        endpoints = await readEndpoints(store.model)
+      } catch {
+        return undefined
+      }
+      const prefs = preferencesFor('cap', capFor(endpoints, config.threshold, config.minCandidates))
+      return prefs === undefined ? undefined : { prefs }
+    }
+    const prefs = preferencesFor(mode)
+    return prefs === undefined ? undefined : { prefs }
+  }
+
+  const wire = createWire({ als, matches: matchesGuarded, resolve: planFor })
+  ctx.effect(() => wire.install(), 'openrouter-cost-guard: request seam')
+
+  /**
+   * Run one adapter stream inside the request context, so the fetch wrapper can
+   * tell which session and model the outgoing call belongs to.
+   */
+  function wrapStream(store, stream) {
+    const iterator = stream[Symbol.asyncIterator]()
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => als.run(store, () => iterator.next()),
+          return: (value) => als.run(store, () => (iterator.return === undefined
+            ? Promise.resolve({ done: true, value })
+            : iterator.return(value))),
+          throw: (error) => als.run(store, () => (iterator.throw === undefined
+            ? Promise.reject(error)
+            : iterator.throw(error))),
+        }
+      },
+    }
+  }
+
+  /** Mark one guarded model call with its session, then delegate unchanged. */
+  function handleStream(options, next) {
+    if (options === null || typeof options !== 'object') return next()
+    if (!config.routing || !config.providers.includes(options.provider)) return next()
+    const sessionId = options.sessionId
+    if (typeof sessionId !== 'string' || sessionId === '') return next()
+    const model = typeof options.model === 'string' ? options.model : ''
+    try {
+      return wrapStream({ sessionId, model }, next())
+    } catch (error) {
+      log(`request context failed: ${error instanceof Error ? error.message : String(error)}`)
+      return next()
+    }
+  }
+
+  ctx.on('llm/stream', handleStream)
+
+  /** Read and validate one mode-change body. */
+  async function readModeBody(req) {
+    const chunks = []
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      if (size > MODE_BODY_LIMIT) throw new Error('body too large')
+      chunks.push(chunk)
+    }
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('body must be an object')
+    const { sessionId, mode } = parsed
+    if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) throw new Error('"sessionId" is required')
+    if (!MODES.includes(mode)) throw new Error(`"mode" must be one of ${MODES.join(', ')}`)
+    return { sessionId, mode }
+  }
+
   /** Serialize one session's states as plain JSON. */
   function statesOf(sessionId) {
     const byModel = states.get(sessionId)
@@ -383,6 +564,7 @@ export function apply(ctx, rawConfig) {
     states.delete(session.id)
     seeded.delete(session.id)
     pending.delete(session.id)
+    modes.delete(session.id)
   })
 
   ctx.effect(() => ctx.webServer.register({
@@ -408,6 +590,10 @@ export function apply(ctx, rawConfig) {
             states: statesOf(sessionId),
             pending: (pending.get(sessionId) ?? 0) > 0,
             providers: [...config.providers],
+            mode: modeOf(sessionId),
+            modes: [...MODES],
+            configSchema: configSchemaKind,
+            ...schemasteryError === undefined ? {} : { configDiagnostic: schemasteryError },
           },
         })
       } catch (error) {
@@ -416,4 +602,25 @@ export function apply(ctx, rawConfig) {
       }
     },
   }), 'openrouter-cost-guard: state route')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: MODE_ROUTE,
+    handler: async (req, res) => {
+      try {
+        if (req.method !== 'POST') {
+          send(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'POST is the supported method' } })
+          return
+        }
+        const { sessionId, mode } = await readModeBody(req)
+        modes.set(sessionId, mode)
+        send(res, 200, { ok: true, value: { sessionId, mode } })
+      } catch (error) {
+        send(res, 400, {
+          ok: false,
+          error: { code: 'bad-request', message: error instanceof Error ? error.message : 'invalid mode request' },
+        })
+      }
+    },
+  }), 'openrouter-cost-guard: mode route')
 }

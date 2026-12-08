@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "OpenRouter Cost Guard",
-    "description": "Un pallino verde o rosso prima del nome del modello nel composer: segnala quando una chiamata OpenRouter è stata instradata a un provider che costa almeno il doppio del più economico disponibile per lo stesso modello.",
+    "description": "Un pallino verde o rosso prima del nome del modello nel composer che segnala quando una chiamata OpenRouter è stata instradata a un provider che costa almeno il doppio del più economico disponibile per lo stesso modello, più un selettore di routing per sessione (Standard, Nitro, Floor, Cap, Auto).",
     "detail": "README.md"
   },
   "dot.cheapest": "il minimo",
