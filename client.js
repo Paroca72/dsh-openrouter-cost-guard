@@ -45,6 +45,7 @@ window.__ModuleLoader__.load({
         'dot.unknown.byok': 'Cost guard: BYOK call, price comparison unavailable',
         'dot.unknown.no-endpoints': 'Cost guard: no comparable provider prices',
         'dot.unknown.cost-unavailable': 'Cost guard: OpenRouter did not report this call cost',
+        'dot.fallback': 'fallback',
         'routing.label': 'Routing',
         'routing.hint': 'How OpenRouter picks the provider for this session. Standard is OpenRouter default routing; Floor always takes the cheapest; Cap bounds the price; Auto moves to Floor while the dot is red.',
         'routing.standard': 'Standard (default)',
@@ -65,6 +66,7 @@ window.__ModuleLoader__.load({
         'dot.unknown.byok': 'Guardia costi: chiamata BYOK, confronto prezzi non disponibile',
         'dot.unknown.no-endpoints': 'Guardia costi: nessun prezzo comparabile',
         'dot.unknown.cost-unavailable': 'Guardia costi: OpenRouter non ha riportato il costo della chiamata',
+        'dot.fallback': 'ripiego',
         'routing.label': 'Routing',
         'routing.hint': 'Come OpenRouter sceglie il provider per questa sessione. Standard è il routing predefinito; Floor prende sempre il più economico; Cap mette un tetto al prezzo; Auto passa a Floor finché il pallino è rosso.',
         'routing.standard': 'Standard (predefinito)',
@@ -253,6 +255,10 @@ window.__ModuleLoader__.load({
           ? money(state.baselineCost)
           : money(state.baselineCost) + ' (' + state.baselineProvider + ')'
         parts.push(money(state.usedCost) + ' vs ' + baseline)
+      }
+      if (state.fallback === true) {
+        const attempt = typeof state.attempt === 'number' ? ' ' + state.attempt : ''
+        parts.push(t('dot.fallback') + attempt)
       }
       if (typeof state.at === 'number') {
         const stamp = time(state.at)

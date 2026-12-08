@@ -239,6 +239,8 @@ export function apply(ctx, rawConfig) {
   const modes = new Map()
   /** sessionId → model → parameter names the last request carried. */
   const seenParams = new Map()
+  /** sessionId → model → router metadata of the last routed call. */
+  const routerMeta = new Map()
   /** Carries the session/model of the call in flight down to the fetch wrapper. */
   const als = new AsyncLocalStorage()
 
@@ -379,6 +381,8 @@ export function apply(ctx, rawConfig) {
         threshold: config.threshold,
         requestedModel: modelId,
         requiredParams: paramsOf(sessionId, modelId),
+        eligible: routerMetaOf(sessionId, modelId)?.available,
+        attempt: routerMetaOf(sessionId, modelId)?.attempt,
         at,
       }))
     } finally {
@@ -457,6 +461,23 @@ export function apply(ctx, rawConfig) {
     byModel.set(model, params.filter(name => typeof name === 'string'))
   }
 
+  /** Record the router's decision facts for the next verdict. */
+  function rememberRouterMeta(sessionId, model, metadata) {
+    if (typeof sessionId !== 'string' || typeof model !== 'string' || model === '') return
+    if (metadata === null || typeof metadata !== 'object') return
+    let byModel = routerMeta.get(sessionId)
+    if (byModel === undefined) {
+      byModel = new Map()
+      routerMeta.set(sessionId, byModel)
+    }
+    byModel.set(model, metadata)
+  }
+
+  /** The router's decision facts for this session/model, when the response carried them. */
+  function routerMetaOf(sessionId, model) {
+    return routerMeta.get(sessionId)?.get(model)
+  }
+
   /** The parameter names the last request for this session/model carried. */
   function paramsOf(sessionId, model) {
     return seenParams.get(sessionId)?.get(model)
@@ -504,7 +525,7 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Last observed request-seam activity, published on the state route for diagnosis. */
-  const wireStats = { entered: 0, planned: 0, withPrefs: 0, lastBodyKind: '', statuses: {}, lastUrl: '', lastAt: 0, bySession: {} }
+  const wireStats = { entered: 0, planned: 0, withPrefs: 0, metadata: 0, lastBodyKind: '', statuses: {}, lastUrl: '', lastAt: 0, bySession: {} }
   const wire = createWire({
     als,
     matches: matchesGuarded,
@@ -541,6 +562,9 @@ export function apply(ctx, rawConfig) {
           }
         } else if (event.kind === 'response') {
           wireStats.statuses[event.status] = (wireStats.statuses[event.status] ?? 0) + 1
+        } else if (event.kind === 'metadata') {
+          wireStats.metadata += 1
+          rememberRouterMeta(event.sessionId, event.model, event.metadata)
         }
       } catch {
         // A diagnostic must never break the request.
@@ -629,6 +653,7 @@ export function apply(ctx, rawConfig) {
     pending.delete(session.id)
     modes.delete(session.id)
     seenParams.delete(session.id)
+    routerMeta.delete(session.id)
   })
 
   ctx.effect(() => ctx.webServer.register({

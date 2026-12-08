@@ -157,3 +157,23 @@ test('unknownState names its reason and keeps the model', () => {
   assert.equal(state.usedCost, null)
   assert.equal(state.at, 7)
 })
+
+test('the baseline follows the router candidates and reports a fallback', () => {
+  const endpoints = [
+    { provider_name: 'Sail Research', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000002', completion: '0.0000002' } },
+    { provider_name: 'Wafer', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.000000036', completion: '0.0000005' } },
+  ]
+  const generation = {
+    model: 'a/b', provider_name: 'Wafer',
+    native_tokens_prompt: 1000, native_tokens_completion: 100, native_tokens_cached: 0,
+    total_cost: 0.00005, is_byok: false,
+  }
+  const base = { generation, endpoints, threshold: 2, requestedModel: 'a/b', at: 1 }
+  const withSail = buildGuardState({ ...base, eligible: ['Sail Research', 'Wafer'], attempt: 1 })
+  assert.equal(withSail.baselineProvider, 'Sail Research')
+  assert.equal(withSail.fallback, undefined)
+  const fallback = buildGuardState({ ...base, eligible: ['Wafer'], attempt: 2 })
+  assert.equal(fallback.baselineProvider, 'Wafer')
+  assert.equal(fallback.fallback, true)
+  assert.equal(fallback.attempt, 2)
+})

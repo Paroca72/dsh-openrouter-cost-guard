@@ -126,3 +126,35 @@ test('a request without routing still reports the parameters it carried', async 
   assert.ok(planned, 'the request was observed')
   assert.deepEqual(planned.params.sort(), ['reasoning', 'tools'])
 })
+
+test('the router metadata is read from the stream without disturbing it', async () => {
+  const seen = []
+  const sse = [
+    'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
+    'data: {"openrouter_metadata":{"attempt":2,"summary":"available=2, selected=Wafer","endpoints":{"available":[{"provider":"Wafer"},{"provider":"Wafer"},{"provider":"Sail Research"}]}}}\n\ndata: [DONE]\n\n',
+  ]
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of sse) controller.enqueue(new TextEncoder().encode(chunk))
+      controller.close()
+    },
+  })
+  const als = new AsyncLocalStorage()
+  const wire = createWire({
+    als,
+    matches: () => true,
+    resolve: () => undefined,
+    fetchImpl: async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    observe: event => seen.push(event),
+  })
+  const response = await als.run({ sessionId: 's1', model: 'a/b' }, () => wire.request('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({ model: 'a/b' }),
+  }))
+  const text = await response.text()
+  assert.ok(text.includes('openrouter_metadata'), 'the consumer still sees the payload')
+  const meta = seen.find(event => event.kind === 'metadata')
+  assert.ok(meta, 'metadata was observed')
+  assert.equal(meta.metadata.attempt, 2)
+  assert.deepEqual(meta.metadata.available, ['Wafer', 'Sail Research'])
+})
