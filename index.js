@@ -19,11 +19,15 @@
  * @module dsh-openrouter-cost-guard
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
+// [DEBUG-a4f2] temporary request journal for the routing verification.
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { buildGuardState, unknownState } from './lib/guard.js'
 import { fetchGeneration, fetchModelEndpoints } from './lib/openrouter.js'
 import { splitModelId } from './lib/pricing.js'
-import { DEFAULT_MODE, MODES, capFor, effectiveMode, normalizeMode, preferencesFor } from './lib/routing.js'
+import { AUTO_HOLD_MS, DEFAULT_MODE, MODES, capFor, effectiveMode, normalizeMode, orderFor, preferencesFor } from './lib/routing.js'
 import { createWire } from './lib/wire.js'
 
 /** Loader row name; the patch inserts this plugin under the same id. */
@@ -78,6 +82,10 @@ const DEFAULT_CONFIG = {
   routing: true,
   /** Fewest comparable providers the price ceiling must leave before it is applied. */
   minCandidates: 3,
+  /** How many providers the floor pin lists, best whole-call cost first. */
+  orderLimit: 3,
+  /** How long `auto` keeps the floor pin after a red call, in milliseconds. */
+  autoHoldMs: AUTO_HOLD_MS,
 }
 
 /**
@@ -147,6 +155,18 @@ export function normalizeConfig(value) {
     }
     config.minCandidates = raw.minCandidates
   }
+  if (raw.orderLimit !== undefined && raw.orderLimit !== null) {
+    if (!Number.isInteger(raw.orderLimit) || raw.orderLimit < 1 || raw.orderLimit > 10) {
+      throw new Error('orderLimit must be an integer from 1 to 10')
+    }
+    config.orderLimit = raw.orderLimit
+  }
+  if (raw.autoHoldMs !== undefined && raw.autoHoldMs !== null) {
+    if (!Number.isInteger(raw.autoHoldMs) || raw.autoHoldMs < 0 || raw.autoHoldMs > 3600000) {
+      throw new Error('autoHoldMs must be an integer from 0 to 3600000')
+    }
+    config.autoHoldMs = raw.autoHoldMs
+  }
   return config
 }
 
@@ -197,7 +217,9 @@ const PLAIN_CONFIG = {
 export const Config = schemastery === undefined ? PLAIN_CONFIG : schemastery.object({
   threshold: schemastery.number().default(DEFAULT_CONFIG.threshold).min(1.0001)
     .description('The dot turns red when the last call costs at least this multiple of the cheapest comparable route.'),
-  minCandidates: schemastery.number().default(DEFAULT_CONFIG.minCandidates).min(1).max(20).step(1)
+  minCandidates: schemastery.number().default(DEFAULT_CONFIG.minCandidates).min(1).max(20).step(1),
+  orderLimit: schemastery.number().default(DEFAULT_CONFIG.orderLimit).min(1).max(10).step(1),
+  autoHoldMs: schemastery.number().default(DEFAULT_CONFIG.autoHoldMs).min(0).max(3600000).step(1000)
     .description('Fewest comparable providers the price ceiling must leave; below this the ceiling is not applied.'),
   routing: schemastery.boolean().default(DEFAULT_CONFIG.routing)
     .description('Apply the selected routing mode to OpenRouter requests. Off keeps every call on OpenRouter default routing.'),
@@ -237,6 +259,8 @@ export function apply(ctx, rawConfig) {
   const pending = new Map()
   /** sessionId → selected routing mode (absent means {@link DEFAULT_MODE}). */
   const modes = new Map()
+  /** `sessionId\u0000model` → deadline until which `auto` keeps the floor pin. */
+  const autoHold = new Map()
   /** sessionId → model → parameter names the last request carried. */
   const seenParams = new Map()
   /** sessionId → model → router metadata of the last routed call. */
@@ -375,7 +399,7 @@ export function apply(ctx, rawConfig) {
         store(sessionId, unknownState(modelId, 'pricing-unavailable', at))
         return
       }
-      store(sessionId, buildGuardState({
+      const state = buildGuardState({
         generation,
         endpoints,
         threshold: config.threshold,
@@ -384,7 +408,9 @@ export function apply(ctx, rawConfig) {
         eligible: routerMetaOf(sessionId, modelId)?.available,
         attempt: routerMetaOf(sessionId, modelId)?.attempt,
         at,
-      }))
+      })
+      if (state.verdict === 'expensive') armAutoHold(sessionId, modelId, Date.now())
+      store(sessionId, state)
     } finally {
       bumpPending(sessionId, -1)
     }
@@ -488,6 +514,32 @@ export function apply(ctx, rawConfig) {
     return normalizeMode(modes.get(sessionId))
   }
 
+  /** Key one session/model pair into the `auto` hold map. */
+  function autoKey(sessionId, model) {
+    return `${sessionId}\u0000${model}`
+  }
+
+  /** Deadline until which `auto` keeps the floor pin for this session/model. */
+  function autoHoldUntil(sessionId, model) {
+    const deadline = autoHold.get(autoKey(sessionId, model))
+    return typeof deadline === 'number' ? deadline : 0
+  }
+
+  /**
+   * Arm the `auto` hold after a red call.
+   *
+   * Entering the floor is immediate; leaving it waits for this deadline and for
+   * a green verdict, so one expensive call cannot flip the mode back and forth
+   * on every message of the same session.
+   */
+  function armAutoHold(sessionId, model, now) {
+    if (!(config.autoHoldMs > 0)) return
+    const key = autoKey(sessionId, model)
+    const deadline = autoHold.get(key)
+    if (typeof deadline === 'number' && deadline > now) return
+    autoHold.set(key, now + config.autoHoldMs)
+  }
+
   /** Whether one absolute URL is the guarded OpenRouter chat endpoint. */
   function matchesGuarded(url) {
     try {
@@ -507,8 +559,13 @@ export function apply(ctx, rawConfig) {
    */
   async function planFor(store) {
     if (!config.routing) return undefined
-    const verdict = states.get(store.sessionId)?.get(store.model)?.verdict
-    const mode = effectiveMode(modeOf(store.sessionId), verdict)
+    const state = states.get(store.sessionId)?.get(store.model)
+    const mode = effectiveMode(
+      modeOf(store.sessionId),
+      state?.verdict,
+      autoHoldUntil(store.sessionId, store.model),
+      Date.now(),
+    )
     if (mode === 'standard') return undefined
     if (mode === 'cap') {
       let endpoints
@@ -520,8 +577,48 @@ export function apply(ctx, rawConfig) {
       const prefs = preferencesFor('cap', capFor(endpoints, config.threshold, config.minCandidates, paramsOf(store.sessionId, store.model)))
       return prefs === undefined ? undefined : { prefs }
     }
+    if (mode === 'floor') {
+      // The pin needs the current catalog; without it the router's own price
+      // sort is still better than no constraint at all.
+      let order
+      try {
+        order = orderFor(
+          await readEndpoints(store.model),
+          {
+            prompt: state?.tokensPrompt ?? 0,
+            completion: state?.tokensCompletion ?? 0,
+            cached: state?.cachedTokens ?? 0,
+          },
+          paramsOf(store.sessionId, store.model),
+          config.orderLimit,
+        )
+      } catch {
+        order = undefined
+      }
+      return { prefs: preferencesFor('floor', undefined, order) }
+    }
     const prefs = preferencesFor(mode)
     return prefs === undefined ? undefined : { prefs }
+  }
+
+  /**
+   * [DEBUG-a4f2] Journal of the last few dispatched bodies and the routing
+   * decision each one received. Removed when the diagnosis is closed.
+   */
+  const JOURNAL = join(tmpdir(), 'dsh-cost-guard-journal.jsonl')
+  const journalIds = new Set()
+  const journalLimit = 6
+  try {
+    writeFileSync(JOURNAL, '')
+  } catch {
+    // A journal that cannot be created only costs the diagnosis.
+  }
+  function journal(record) {
+    try {
+      appendFileSync(JOURNAL, JSON.stringify(record) + '\n')
+    } catch {
+      // Diagnostics never break a call.
+    }
   }
 
   /** Last observed request-seam activity, published on the state route for diagnosis. */
@@ -545,6 +642,11 @@ export function apply(ctx, rawConfig) {
           }
         } else if (event.kind === 'planned') {
           wireStats.planned += 1
+          // [DEBUG-a4f2] Keep the exact body that leaves the process.
+          if (journalIds.size < journalLimit && event.applied === true && typeof event.body === 'string' && event.body !== '') {
+            journalIds.add(String(event.callId))
+            journal({ k: 'req', callId: event.callId, ts: Date.now(), sessionId: event.sessionId, model: event.model, applied: event.applied, prefs: event.prefsJson, keys: event.bodyKeys, body: event.body.slice(0, 400000) })
+          }
           rememberParams(event.sessionId, event.model, event.params)
           wireStats.lastBodyKind = String(event.bodyKind)
           wireStats.lastPrefs = event.prefs === true
@@ -564,6 +666,10 @@ export function apply(ctx, rawConfig) {
           wireStats.statuses[event.status] = (wireStats.statuses[event.status] ?? 0) + 1
         } else if (event.kind === 'metadata') {
           wireStats.metadata += 1
+          // [DEBUG-a4f2] Pair the decision with the body sent for that call.
+          if (journalIds.has(String(event.callId))) {
+            journal({ k: 'meta', callId: event.callId, ts: Date.now(), genId: event.generationId, sessionId: event.sessionId, selected: event.metadata?.selected, attempt: event.metadata?.attempt, availableCount: event.metadata?.available?.length, available: event.metadata?.available, raw: JSON.stringify(event.raw ?? null).slice(0, 6000) })
+          }
           rememberRouterMeta(event.sessionId, event.model, event.metadata)
         }
       } catch {

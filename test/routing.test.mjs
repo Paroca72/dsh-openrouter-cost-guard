@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MODES, DEFAULT_MODE, normalizeMode, effectiveMode, preferencesFor, capFor } from '../lib/routing.js'
+import { AUTO_HOLD_MS, MODES, DEFAULT_MODE, normalizeMode, effectiveMode, preferencesFor, capFor, orderFor } from '../lib/routing.js'
+import { endpointCost } from '../lib/pricing.js'
 
 const endpoints = [
   { provider_name: 'A', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000002', completion: '0.0000002' } },
@@ -66,4 +67,76 @@ test('the ceiling ignores a provider that cannot accept the request parameters',
     : { ...endpoint, supported_parameters: ['tools', 'reasoning'] })
   // Sail/A is excluded, so the widened ceiling has to reach D to leave three.
   assert.deepEqual(capFor(withoutReasoning, 2, 3, ['reasoning']), { prompt: 0.5, completion: 2 })
+})
+
+/** One call's real mix from production: 33.7k prompt tokens, 6.6k completion. */
+const productionTokens = { prompt: 33716, completion: 6572, cached: 0 }
+
+test('the floor pin ranks providers by the whole call, not the prompt price', () => {
+  // PromptCheap is cheaper on input (2.0e-8 vs 2.6e-8) and dearer on output
+  // (1.5e-6 vs 2.6e-7): OpenRouter's sort: price picks it, the call does not.
+  const catalog = [
+    { provider_name: 'PromptCheap', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000002', completion: '0.0000015' } },
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.000000026', completion: '0.00000026' } },
+  ]
+  assert.deepEqual(orderFor(catalog, productionTokens, []), ['Sail', 'PromptCheap'])
+  // The observed production cost of this mix, per provider, confirms the order.
+  assert.equal(Math.round(endpointCost(catalog[1].pricing, productionTokens) * 1e6) / 1e6, 0.002585)
+  assert.equal(Math.round(endpointCost(catalog[0].pricing, productionTokens) * 1e6) / 1e6, 0.010532)
+})
+
+test('the pin keeps one entry per provider and honours the limit', () => {
+  const catalog = [
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000009', completion: '0.0000009' } },
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.000000026', completion: '0.00000026' } },
+    { provider_name: 'Mid', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000004', completion: '0.00000075' } },
+    { provider_name: 'Slow', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.0000002', completion: '0.0000008' } },
+  ]
+  assert.deepEqual(orderFor(catalog, productionTokens, [], 2), ['Sail', 'Mid'])
+  assert.deepEqual(orderFor(catalog, productionTokens, []), ['Sail', 'Mid', 'Slow'])
+})
+
+test('the pin drops routes the call cannot use', () => {
+  const catalog = [
+    { provider_name: 'NoTools', status: 0, uptime_last_1d: 100, supported_parameters: ['temperature'], pricing: { prompt: '0.000000001', completion: '0.00000001' } },
+    { provider_name: 'Down', status: -5, uptime_last_1d: 0, supported_parameters: ['tools'], pricing: { prompt: '0.000000002', completion: '0.00000002' } },
+    { provider_name: 'NoReasoning', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.000000003', completion: '0.00000003' } },
+    { provider_name: 'Free', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' } },
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools', 'reasoning'], pricing: { prompt: '0.000000026', completion: '0.00000026' } },
+  ]
+  assert.deepEqual(orderFor(catalog, productionTokens, ['reasoning']), ['Sail'])
+})
+
+test('without a known token mix the pin ranks on the advertised prices', () => {
+  const catalog = [
+    { provider_name: 'PromptCheap', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.00000002', completion: '0.0000015' } },
+    { provider_name: 'Sail', status: 0, uptime_last_1d: 100, supported_parameters: ['tools'], pricing: { prompt: '0.000000026', completion: '0.00000026' } },
+  ]
+  assert.deepEqual(orderFor(catalog, undefined, []), ['Sail', 'PromptCheap'])
+  assert.deepEqual(orderFor([], productionTokens, []), [])
+})
+
+test('auto enters the floor at once and leaves it only after the hold', () => {
+  const now = 1_000
+  assert.equal(effectiveMode('auto', 'expensive', 0, now), 'floor')
+  assert.equal(effectiveMode('auto', 'ok', now + 1, now), 'floor')
+  assert.equal(effectiveMode('auto', 'ok', now, now), 'standard')
+  assert.equal(effectiveMode('auto', 'unknown', now + 1, now), 'floor')
+  assert.equal(effectiveMode('nitro', 'expensive', now + 1, now), 'nitro')
+  assert.equal(effectiveMode('standard', 'expensive', 0, now), 'standard')
+})
+
+test('the floor pin reaches the preferences and stays within the limit', () => {
+  assert.deepEqual(preferencesFor('floor', undefined, ['Sail', 'Mid', 'Slow', 'Extra']), {
+    sort: 'price',
+    require_parameters: true,
+    allow_fallbacks: true,
+    order: ['Sail', 'Mid', 'Slow'],
+  })
+  // No ranking available keeps the previous behaviour: price sort alone.
+  assert.deepEqual(preferencesFor('floor', undefined, []), { sort: 'price', require_parameters: true, allow_fallbacks: true })
+})
+
+test('the hold window is a real duration', () => {
+  assert.equal(AUTO_HOLD_MS, 90000)
 })
